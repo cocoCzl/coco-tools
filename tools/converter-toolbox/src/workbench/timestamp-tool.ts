@@ -51,6 +51,14 @@ export function bindTimestampTool(
 ): { dispose: () => void; syncClock: () => void } {
   let clock: number | undefined
   let disposed = false
+  let revision = 0
+  const clearFeedback = () => {
+    revision++
+    app.querySelector('#timestamp-message')!.textContent = ''
+  }
+  const copyEnabled = (id: string, enabled: boolean) => {
+    app.querySelector<HTMLButtonElement>(`[data-copy="${id}"]`)!.disabled = !enabled
+  }
   const date = app.querySelector<HTMLInputElement>('#date-input')!
   const time = app.querySelector<HTMLInputElement>('#time-input')!
   const input = app.querySelector<HTMLInputElement>('#timestamp-input')!
@@ -63,9 +71,11 @@ export function bindTimestampTool(
   zone.value = state.zone
   let timestampValid = false
   const updateTimestamp = () => {
+    clearFeedback()
     state.input = input.value
     state.unit = unit.value as TimestampUnit
     timestampValid = false
+    copyEnabled('date-result', false)
     const result = app.querySelector('#date-result')!
     if (!state.input.trim()) {
       result.textContent = '等待输入'
@@ -74,11 +84,13 @@ export function bindTimestampTool(
     try {
       result.textContent = timestampToLocal(state.input, state.unit, state.zone)
       timestampValid = true
+      copyEnabled('date-result', true)
     } catch (error) {
       result.textContent = error instanceof Error ? error.message : '无效时间戳'
     }
   }
   const updateDate = () => {
+    clearFeedback()
     state.date = date.value
     state.time = time.value
     try {
@@ -86,11 +98,15 @@ export function bindTimestampTool(
       app.querySelector('#seconds-result')!.textContent = result.seconds
       app.querySelector('#milliseconds-result')!.textContent = result.milliseconds
       app.querySelector('#date-error')!.textContent = ''
+      copyEnabled('seconds-result', true)
+      copyEnabled('milliseconds-result', true)
     } catch (error) {
       app.querySelector('#seconds-result')!.textContent = '—'
       app.querySelector('#milliseconds-result')!.textContent = '—'
       app.querySelector('#date-error')!.textContent =
         error instanceof Error ? error.message : '无效日期'
+      copyEnabled('seconds-result', false)
+      copyEnabled('milliseconds-result', false)
     }
   }
   const updateNow = () => {
@@ -131,12 +147,13 @@ export function bindTimestampTool(
       const targetId = button.dataset.copy!
       const content = app.querySelector(`#${targetId}`)?.textContent?.trim()
       if (!content || content === '—' || (targetId === 'date-result' && !timestampValid)) return
+      const copiedRevision = revision
       try {
         await navigator.clipboard.writeText(content)
-        if (disposed) return
+        if (disposed || copiedRevision !== revision) return
         app.querySelector('#timestamp-message')!.textContent = '已复制结果。'
       } catch {
-        if (!disposed)
+        if (!disposed && copiedRevision === revision)
           app.querySelector('#timestamp-message')!.textContent =
             '复制失败，请检查剪贴板权限或手动复制。'
       }

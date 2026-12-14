@@ -1,5 +1,5 @@
 import { test, expect, chromium, type BrowserContext, type Page } from '@playwright/test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -31,6 +31,403 @@ test.afterAll(async () => {
 test.beforeEach(async () => {
   await page.evaluate(() => localStorage.clear())
   await page.reload()
+})
+
+test('native action reuses the workbench after two real Service Worker stop/start cycles', async () => {
+  test.setTimeout(60_000)
+  const url = page.url()
+  let worker = context.serviceWorkers()[0]
+  const workerUrl = worker.url()
+  const cdp = await context.newCDPSession(page)
+  const versions = new Map<
+    string,
+    { versionId: string; scriptURL: string; runningStatus: string }
+  >()
+  cdp.on('ServiceWorker.workerVersionUpdated', ({ versions: updates }) => {
+    for (const version of updates) versions.set(version.versionId, version)
+  })
+  await cdp.send('ServiceWorker.enable')
+  const click = async () =>
+    worker.evaluate(() => {
+      // Chromium's native extension Event dispatch invokes the original registered listener.
+      // No product source is replayed and no additional listeners are installed.
+      for (let i = 0; i < 3; i++) (globalThis as any).chrome.action.onClicked.dispatch()
+    })
+  const currentId = await page.evaluate(
+    async () => (await (globalThis as any).chrome.tabs.getCurrent()).id,
+  )
+  const assertReused = async () => {
+    await expect
+      .poll(() =>
+        page.evaluate(
+          async () =>
+            (await (globalThis as any).chrome.storage.session.get(['workbenchTabId']))
+              .workbenchTabId,
+        ),
+      )
+      .toBe(currentId)
+    expect(context.pages().filter((p) => p.url() === url)).toHaveLength(1)
+  }
+  try {
+    await click()
+    await assertReused()
+    await page.locator('#input').fill('{"wake":true}')
+    await page.locator('[data-run="format"]').click()
+    await expect(page.locator('#output')).toHaveValue('{\n  "wake": true\n}')
+    for (let i = 0; i < 2; i++) {
+      if (i === 1)
+        await page.evaluate(() =>
+          (globalThis as any).chrome.storage.session.remove('workbenchTabId'),
+        )
+      await expect
+        .poll(
+          () =>
+            [...versions.values()].find(
+              (v) => v.scriptURL === workerUrl && v.runningStatus === 'running',
+            )?.versionId,
+        )
+        .toBeTruthy()
+      const version = [...versions.values()].find(
+        (v) => v.scriptURL === workerUrl && v.runningStatus === 'running',
+      )!
+      await worker.evaluate(() => {
+        ;(globalThis as any).lifecycleProbe = 'before-stop'
+      })
+      await cdp.send('ServiceWorker.stopWorker', { versionId: version.versionId })
+      await expect.poll(() => versions.get(version.versionId)?.runningStatus).toBe('stopped')
+      await cdp.send('ServiceWorker.startWorker', {
+        scopeURL: workerUrl.slice(0, workerUrl.lastIndexOf('/') + 1),
+      })
+      await expect.poll(() => versions.get(version.versionId)?.runningStatus).toBe('running')
+      worker = context.serviceWorkers().find((w) => w.url() === workerUrl)!
+      expect(await worker.evaluate(() => (globalThis as any).lifecycleProbe)).toBeUndefined()
+      await click()
+      await assertReused()
+      await expect(page.locator('#input')).toHaveValue('{"wake":true}')
+      await expect(page.locator('#output')).toHaveValue('{\n  "wake": true\n}')
+    }
+    const windowId = await page.evaluate(async () => {
+      const chrome = (globalThis as any).chrome
+      const tab = await chrome.tabs.getCurrent()
+      return (await chrome.windows.create({ tabId: tab.id, focused: false })).id
+    })
+    await click()
+    await expect
+      .poll(() =>
+        page.evaluate(
+          async (id) => (await (globalThis as any).chrome.windows.get(id)).focused,
+          windowId,
+        ),
+      )
+      .toBe(true)
+    await page.goto('about:blank')
+    await click()
+    await expect.poll(() => context.pages().filter((p) => p.url() === url).length).toBe(1)
+    expect(page.url()).toBe('about:blank')
+    await context
+      .pages()
+      .find((p) => p.url() === url)!
+      .close()
+    await click()
+    await expect.poll(() => context.pages().filter((p) => p.url() === url).length).toBe(1)
+  } finally {
+    await cdp.detach()
+    for (const other of context.pages())
+      if (other !== page && other.url() === url) await other.close()
+    await page.goto(url)
+  }
+})
+
+test('strict UTF-8 imports retain previous input, result and download on malformed bytes', async () => {
+  for (const source of ['{"x":"中文😀�"}', '\uFEFF{"x":"中文😀"}', '\uFEFF\uFEFF{}']) {
+    await page.locator('#file-input').setInputFiles({
+      name: 'utf8.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(source),
+    })
+    await expect(page.locator('#input')).toHaveValue(source.replace(/^\uFEFF/, ''))
+  }
+  await page.locator('#input').fill('{"keep":true}')
+  await page.locator('[data-run="format"]').click()
+  await expect(page.locator('#output')).toHaveValue('{\n  "keep": true\n}')
+  for (const buffer of [
+    Buffer.from([0x7b, 0x22, 0x78, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]),
+    Buffer.from([0xe4, 0xb8]),
+  ]) {
+    for (let retry = 0; retry < 2; retry++) {
+      await page
+        .locator('#file-input')
+        .setInputFiles({ name: 'invalid.json', mimeType: 'application/json', buffer })
+      await expect(page.locator('#message')).toContainText('请另存为 UTF-8 后重试')
+      await expect(page.locator('#input')).toHaveValue('{"keep":true}')
+      await expect(page.locator('#output')).toHaveValue('{\n  "keep": true\n}')
+      await expect(page.locator('[data-action="download"]')).toBeEnabled()
+    }
+  }
+})
+
+test('CRLF and mixed-newline imports keep find, next match and restored module selection aligned', async () => {
+  for (const source of [
+    '{\r\n  "中文😀": "needle",\r\n  "next": "needle"\r\n}',
+    '{\n  "中文😀": "needle",\r\n  "next": "needle"\r}',
+  ]) {
+    const normalized = source.replace(/\r\n?/g, '\n')
+    await page.locator('#file-input').setInputFiles({
+      name: 'windows.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(source),
+    })
+    await expect(page.locator('#input')).toHaveValue(normalized)
+    await page
+      .locator('#input')
+      .evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(0, 0))
+    await page.locator('[data-action="toggle-find"]').click()
+    await page.locator('#find-input').fill('needle')
+    for (const at of [
+      normalized.indexOf('needle'),
+      normalized.lastIndexOf('needle'),
+      normalized.indexOf('needle'),
+    ]) {
+      await page.locator('[data-action="find"]').click()
+      expect(
+        await page.locator('#input').evaluate((input: HTMLTextAreaElement) => ({
+          start: input.selectionStart,
+          selected: input.value.slice(input.selectionStart, input.selectionEnd),
+        })),
+      ).toEqual({ start: at, selected: 'needle' })
+    }
+    await page.locator('[data-run="format"]').click()
+    await expect(page.locator('#output')).toHaveValue(
+      JSON.stringify(JSON.parse(normalized), null, 2),
+    )
+    await page.locator('[data-module="yaml"]').click()
+    await page.locator('[data-module="json-format"]').click()
+    await expect(page.locator('#input')).toHaveValue(normalized)
+    await page.locator('[data-action="toggle-find"]').click()
+    await page.locator('#find-input').fill('needle')
+    await page
+      .locator('#input')
+      .evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(0, 0))
+    await page.locator('[data-action="find"]').click()
+    expect(
+      await page.locator('#input').evaluate((input: HTMLTextAreaElement) => input.selectionStart),
+    ).toBe(normalized.indexOf('needle'))
+    await page.locator('[data-action="close-find"]').click()
+  }
+})
+
+test('CRLF and mixed-newline import errors select the editor character at the displayed line and column', async () => {
+  for (const source of [
+    '{\r\n  "中文😀": 1,\r\n  "b": 2,\r\n  "中文😀": 3\r\n}',
+    '{\n  "中文😀": 1,\r\n  "b": 2,\r  "中文😀": 3\n}',
+  ]) {
+    const normalized = source.replace(/\r\n?/g, '\n')
+    await page.locator('#file-input').setInputFiles({
+      name: 'duplicate.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(source),
+    })
+    await page.locator('[data-run="format"]').click()
+    await expect(page.locator('#message')).toContainText('第 4 行，第 3 列')
+    await page.locator('[data-action="locate-error"]').click()
+    expect(
+      await page.locator('#input').evaluate((input: HTMLTextAreaElement) => ({
+        start: input.selectionStart,
+        selected: input.value.slice(input.selectionStart, input.selectionEnd),
+      })),
+    ).toEqual({ start: normalized.lastIndexOf('"中文😀"'), selected: '"' })
+    await expect(page.locator('#cursor-position')).toHaveText('第 4 行，第 3 列')
+  }
+})
+
+test('refilling CRLF output uses editor LF consistently while copying and downloading preserve raw result', async () => {
+  await page.locator('[data-module="json-escape"]').click()
+  const raw = '中文😀\r\nneedle\n第二行\rneedle'
+  const normalized = raw.replace(/\r\n?/g, '\n')
+  await page.locator('#input').fill(JSON.stringify(raw))
+  await page.locator('[data-run="unescape"]').click()
+  await expect(page.locator('#output')).toHaveValue(normalized)
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (value: string) => {
+          ;(window as any).copiedNewlines = value
+        },
+      },
+    }),
+  )
+  await page.locator('[data-action="copy-output"]').click()
+  expect(await page.evaluate(() => (window as any).copiedNewlines)).toBe(raw)
+  const downloaded = page.waitForEvent('download')
+  await page.locator('[data-action="download"]').click()
+  const path = await (await downloaded).path()
+  expect(await readFile(path!, 'utf8')).toBe(raw)
+  await page.locator('[data-action="use-result"]').click()
+  await expect(page.locator('#input')).toHaveValue(normalized)
+  await page
+    .locator('#input')
+    .evaluate((input: HTMLTextAreaElement) => input.setSelectionRange(0, 0))
+  await page.locator('[data-action="toggle-find"]').click()
+  await page.locator('#find-input').fill('needle')
+  for (const at of [normalized.indexOf('needle'), normalized.lastIndexOf('needle')]) {
+    await page.locator('[data-action="find"]').click()
+    expect(
+      await page.locator('#input').evaluate((input: HTMLTextAreaElement) => input.selectionStart),
+    ).toBe(at)
+  }
+  await page.locator('[data-module="yaml"]').click()
+  await page.locator('[data-module="json-escape"]').click()
+  await expect(page.locator('#input')).toHaveValue(normalized)
+  await page.locator('[data-run="escape"]').click()
+  await expect(page.locator('#output')).toHaveValue(JSON.stringify(normalized))
+  await page
+    .locator('#file-input')
+    .setInputFiles({ name: 'raw.txt', mimeType: 'text/plain', buffer: Buffer.from(raw) })
+  await page.locator('[data-run="escape"]').click()
+  await expect(page.locator('#output')).toHaveValue(JSON.stringify(normalized))
+})
+
+test('whitespace text can be escaped; composing shortcuts do not convert, search or close find', async () => {
+  await page.locator('[data-module="json-escape"]').click()
+  await page.locator('#input').fill(' \t\n')
+  await page.locator('[data-run="escape"]').click()
+  await expect(page.locator('#output')).toHaveValue('" \\t\\n"')
+  await page.locator('[data-module="json-format"]').click()
+  await page.locator('#input').fill(' \t\n')
+  await page.locator('[data-run="format"]').click()
+  await expect(page.locator('#message')).toContainText('请输入')
+  await page.locator('#input').fill('{"中文":1}')
+  for (const key of ['Enter', 'f'])
+    await page.locator('#input').dispatchEvent('keydown', { key, ctrlKey: true, isComposing: true })
+  await expect(page.locator('#output')).toHaveValue('')
+  await expect(page.locator('#find-tools')).toBeHidden()
+  await page
+    .locator('#input')
+    .dispatchEvent('keydown', { key: 'Enter', ctrlKey: true, keyCode: 229 })
+  await expect(page.locator('#output')).toHaveValue('')
+  await page.locator('[data-action="toggle-find"]').click()
+  await page.locator('#find-input').fill('中文')
+  await page.locator('#find-input').dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+  await expect(page.locator('#find-input')).toBeFocused()
+  await page.locator('#find-input').dispatchEvent('keydown', { key: 'Escape', isComposing: true })
+  await expect(page.locator('#find-tools')).toBeVisible()
+})
+
+test('timestamp copy availability and messages follow valid results and ignore late clipboard completions', async () => {
+  await page.locator('[data-module="timestamp"]').click()
+  const copy = page.locator('[data-copy="date-result"]')
+  await expect(copy).toBeDisabled()
+  await page.locator('#timestamp-unit').selectOption('seconds')
+  await page.locator('#timestamp-input').fill('0')
+  await expect(copy).toBeEnabled()
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: () =>
+          new Promise((resolve) => {
+            ;(window as any).finishCopy = resolve
+          }),
+      },
+    }),
+  )
+  await copy.click()
+  await page.locator('#timestamp-input').fill('bad')
+  await page.evaluate(() => (window as any).finishCopy())
+  await expect(copy).toBeDisabled()
+  await expect(page.locator('#timestamp-message')).toHaveText('')
+  await page.locator('#date-input').fill('')
+  await expect(page.locator('[data-copy="seconds-result"]')).toBeDisabled()
+  await expect(page.locator('[data-copy="milliseconds-result"]')).toBeDisabled()
+  await page.locator('#date-input').fill('2024-06-01')
+  await expect(page.locator('[data-copy="milliseconds-result"]')).toBeEnabled()
+  await page.evaluate(() =>
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async () => {} },
+    }),
+  )
+  await page.locator('[data-copy="milliseconds-result"]').click()
+  await expect(page.locator('#timestamp-message')).toContainText('已复制')
+  await page.locator('#time-input').fill('')
+  await expect(page.locator('#timestamp-message')).toHaveText('')
+})
+
+test('result refill checks UTF-8 limit before replacing data, accepting exactly 20 MiB', async () => {
+  test.setTimeout(60_000)
+  for (const [bytes, multi] of [
+    [20 * 1024 ** 2, false],
+    [20 * 1024 ** 2, true],
+    [20 * 1024 ** 2 + 1, false],
+    [20 * 1024 ** 2 + 1, true],
+  ] as const) {
+    await page.reload()
+    await page.evaluate(
+      ({ bytes, multi }) => {
+        const output = multi
+          ? '中'.repeat(Math.floor(bytes / 3)) + 'x'.repeat(bytes % 3)
+          : 'x'.repeat(bytes)
+        class ResultWorker {
+          onmessage?: (event: any) => void
+          postMessage(request: { id: number }) {
+            queueMicrotask(() =>
+              this.onmessage?.({
+                data: { id: request.id, ok: true, result: { output, outputBytes: bytes } },
+              }),
+            )
+          }
+          terminate() {}
+        }
+        Object.assign(window, { Worker: ResultWorker })
+      },
+      { bytes, multi },
+    )
+    await page.locator('#input').fill('{"original":1}')
+    await page.locator('[data-run="format"]').click()
+    await expect(page.locator('[data-action="use-result"]')).toBeEnabled()
+    await page.locator('[data-action="use-result"]').click()
+    if (bytes > 20 * 1024 ** 2) {
+      await expect(page.locator('#message')).toContainText('20 MiB')
+      await expect(page.locator('#input')).toHaveValue('{"original":1}')
+      await expect(page.locator('[data-action="copy-output"]')).toBeEnabled()
+      await expect(page.locator('[data-action="download"]')).toBeEnabled()
+      expect(
+        await page
+          .locator('#output')
+          .evaluate((e: HTMLTextAreaElement) => new TextEncoder().encode(e.value).length),
+      ).toBe(bytes)
+    } else {
+      expect(
+        await page
+          .locator('#input')
+          .evaluate((e: HTMLTextAreaElement) => new TextEncoder().encode(e.value).length),
+      ).toBe(bytes)
+      await expect(page.locator('#output')).toHaveValue('')
+    }
+  }
+})
+
+test('URL errors locate the original percent sign and warning summaries retain totals and short messages', async () => {
+  await page.locator('[data-module="url"]').click()
+  await page.locator('#input').fill('a=1&test=%XY')
+  await page.locator('[data-run="query"]').click()
+  await expect(page.locator('#message')).toContainText('第 10 列')
+  await page.locator('[data-action="locate-error"]').click()
+  expect(await page.locator('#input').evaluate((e: HTMLTextAreaElement) => e.selectionStart)).toBe(
+    9,
+  )
+  await page
+    .locator('#input')
+    .fill(
+      JSON.stringify(Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['empty' + i, []]))),
+    )
+  await page.locator('[data-run="url"]').click()
+  await expect(page.locator('#message')).toContainText('共 1000 条提示')
+  expect((await page.locator('#message').textContent())!.length).toBeLessThan(6000)
+  await page.locator('#input').fill('{"a":[]}')
+  await page.locator('[data-run="url"]').click()
+  await expect(page.locator('#message span:last-child')).toHaveText('字段“a”是空数组，已跳过。')
 })
 
 test('workbench exposes only the six V1 modules and restores preferences', async () => {
@@ -284,7 +681,7 @@ test.describe('state and lifecycle regressions', () => {
     await expect(page.locator('[data-run="format"]')).toBeEnabled()
     expect(await page.evaluate(() => (window as any).liveWorkers())).toBe(0)
     await page.evaluate(() => {
-      File.prototype.text = () =>
+      File.prototype.arrayBuffer = () =>
         new Promise((resolve) => {
           ;(window as any).finishFile = resolve
         })
@@ -292,14 +689,18 @@ test.describe('state and lifecycle regressions', () => {
     const small = { name: 'late.json', mimeType: 'application/json', buffer: Buffer.from('{}') }
     await page.locator('#file-input').setInputFiles(small)
     await page.locator('#file-input').setInputFiles(large)
-    await page.evaluate(() => (window as any).finishFile('late result'))
+    await page.evaluate(() =>
+      (window as any).finishFile(new TextEncoder().encode('late result').buffer),
+    )
     await expect(page.locator('#input')).toHaveValue('{"old":1}')
     await expect(page.locator('#message')).toContainText('尚未读取')
     await page.locator('#file-input').setInputFiles(small)
     await page.locator('[data-module="yaml"]').click()
     await page.locator('[data-module="json-format"]').click()
     await expect(page.locator('#message')).toContainText('文件读取已取消')
-    await page.evaluate(() => (window as any).finishFile('late result'))
+    await page.evaluate(() =>
+      (window as any).finishFile(new TextEncoder().encode('late result').buffer),
+    )
     await expect(page.locator('#input')).toHaveValue('{"old":1}')
     await expect(page.locator('#message')).toContainText('文件读取已取消')
   })
@@ -318,7 +719,7 @@ test.describe('state and lifecycle regressions', () => {
     await expect(page.locator('#output')).toHaveValue('')
     await page.evaluate(() => {
       ;(window as any).fileReads = 0
-      File.prototype.text = async () => {
+      File.prototype.arrayBuffer = async () => {
         ;(window as any).fileReads++
         throw new Error('unreadable')
       }
@@ -339,7 +740,7 @@ test.describe('state and lifecycle regressions', () => {
 
   test('late file reads cannot overwrite edits, clear or a different module', async () => {
     await page.evaluate(() => {
-      File.prototype.text = () =>
+      File.prototype.arrayBuffer = () =>
         new Promise((resolve) => {
           ;(window as any).finishFile = resolve
         })
@@ -350,7 +751,9 @@ test.describe('state and lifecycle regressions', () => {
       if (action === 'edit') await page.locator('#input').fill('new input')
       if (action === 'clear') await page.locator('[data-action="clear"]').click()
       if (action === 'switch') await page.locator('[data-module="yaml"]').click()
-      await page.evaluate(() => (window as any).finishFile('late result'))
+      await page.evaluate(() =>
+        (window as any).finishFile(new TextEncoder().encode('late result').buffer),
+      )
       await expect(page.locator('#input')).toHaveValue(action === 'edit' ? 'new input' : '')
     }
   })
@@ -567,12 +970,22 @@ test.describe('state and lifecycle regressions', () => {
 })
 
 test('all six modules work offline without external conversion requests', async () => {
-  await page.reload()
+  const url = page.url()
+  await page.goto('about:blank')
   const requests: string[] = []
   const listener = (request: { url(): string }) => requests.push(request.url())
   context.on('request', listener)
   await context.setOffline(true)
   try {
+    await page.goto(url)
+    const marker = 'PRIVATE_SYNTHETIC_UTF8_中文_20261212'
+    await page.locator('#file-input').setInputFiles({
+      name: 'private.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ marker })),
+    })
+    await page.locator('[data-run="format"]').click()
+    await expect(page.locator('#output')).toHaveValue(new RegExp(marker))
     for (const [module, operation, input, expected] of [
       ['json-format', 'format', '{"id":9007199254740993}', /9007199254740993/],
       ['json-escape', 'escape', 'text', /"text"/],
@@ -591,6 +1004,30 @@ test('all six modules work offline without external conversion requests', async 
     await page.locator('#timestamp-input').fill('-1')
     await expect(page.locator('#date-result')).toContainText('1969')
     expect(requests.filter((url) => !url.startsWith('chrome-extension://'))).toEqual([])
+    const persisted = await page.evaluate(async () => {
+      const chrome = (globalThis as any).chrome
+      return {
+        local: { ...localStorage },
+        session: { ...sessionStorage },
+        extension: await Promise.all([
+          chrome.storage.local.get(null),
+          chrome.storage.sync.get(null),
+          chrome.storage.session.get(null),
+        ]),
+        databases: await indexedDB.databases(),
+        caches: await caches.keys(),
+      }
+    })
+    expect(JSON.stringify(persisted)).not.toContain(marker)
+    expect(
+      Object.keys(persisted.local).filter((key) => key !== 'converter-toolbox-preferences'),
+    ).toEqual([])
+    expect(persisted.session).toEqual({})
+    expect(persisted.databases).toEqual([])
+    expect(persisted.caches).toEqual([])
+    await page.reload()
+    await expect(page.locator('#input')).toHaveValue('')
+    await expect(page.locator('#output')).toHaveValue('')
   } finally {
     await context.setOffline(false)
     context.off('request', listener)

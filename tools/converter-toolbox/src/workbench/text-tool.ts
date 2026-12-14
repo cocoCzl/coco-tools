@@ -126,7 +126,7 @@ export function bindTextTool(
       button.setAttribute('aria-pressed', String(selected))
     })
     invalidate('正在转换，请稍候…', 'running')
-    if (!state.input.trim()) {
+    if (operation === 'escape' ? !state.input.length : !state.input.trim()) {
       setStatus('error', '请输入要处理的内容。')
       input.focus()
       return
@@ -144,7 +144,16 @@ export function bindTextTool(
       if (disposed || revision !== state.revision) return
       state.result = result
       output.value = result.output
-      setStatus('success', result.warnings?.join(' ') || '转换完成。')
+      const warnings = result.warnings ?? []
+      const samples = warnings
+        .slice(0, 5)
+        .map((text) => (text.length > 1000 ? `${text.slice(0, 1000)}…` : text))
+      setStatus(
+        'success',
+        warnings.length > 5 || samples.some((text, i) => text !== warnings[i])
+          ? `共 ${warnings.length} 条提示，以下为部分内容：${samples.join(' ')}`
+          : samples.join(' ') || '转换完成。',
+      )
     } catch (error) {
       if (disposed || revision !== state.revision) return
       state.location = error instanceof ToolError ? error.location : undefined
@@ -221,10 +230,15 @@ export function bindTextTool(
   })
   app.querySelector('[data-action="use-result"]')!.addEventListener('click', () => {
     if (!state.result) return
+    if ((state.result.outputBytes ?? utf8Bytes(state.result.output)) > INPUT_LIMIT_BYTES) {
+      setStatus('error', '结果超过 20 MiB，无法作为输入；可继续复制或下载结果。')
+      return
+    }
     const result = state.result.output
     // Explicit action replaces this module's input; the label describes the replacement.
     invalidate('已将结果作为输入，请选择下一步转换。')
-    state.input = input.value = result
+    input.value = result
+    state.input = input.value
     updatePosition()
     input.focus()
   })
@@ -242,14 +256,31 @@ export function bindTextTool(
     readingFile = true
     const revision = state.revision
     try {
-      const text = (await selected.text()).replace(/^\uFEFF/, '')
+      const buffer = await selected.arrayBuffer()
+      if (disposed || revision !== state.revision) return
+      let text: string
+      try {
+        text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+          .decode(buffer)
+          .replace(/^\uFEFF/, '')
+      } catch {
+        throw new ToolError(
+          'INVALID_UTF8',
+          '文件不是有效的 UTF-8，已保留输入和结果；请另存为 UTF-8 后重试。',
+        )
+      }
       if (disposed || revision !== state.revision) return
       invalidate(`已导入 ${selected.name}`)
-      state.input = input.value = text
+      // Textareas normalize CRLF/CR to LF. State and editor must share the same indices.
+      input.value = text
+      state.input = input.value
       updatePosition()
-    } catch {
+    } catch (error) {
       if (!disposed && revision === state.revision)
-        setStatus('error', '文件读取失败，已保留输入；请重试。')
+        setStatus(
+          'error',
+          error instanceof ToolError ? error.message : '文件读取失败，已保留输入；请重试。',
+        )
     } finally {
       if (!disposed && revision === state.revision) readingFile = false
     }
@@ -288,6 +319,7 @@ export function bindTextTool(
     .querySelector('[data-action="close-find"]')!
     .addEventListener('click', () => setFindOpen(false))
   findPanel.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Escape') {
       event.preventDefault()
       setFindOpen(false)
@@ -312,6 +344,7 @@ export function bindTextTool(
   }
   app.querySelector('[data-action="find"]')!.addEventListener('click', find)
   search.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter') {
       event.preventDefault()
       find()
@@ -351,6 +384,7 @@ export function bindTextTool(
     }
   }
   input.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return
     if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
       event.preventDefault()
       void copyOutput()

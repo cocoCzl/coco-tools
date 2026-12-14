@@ -49,6 +49,16 @@ xvfb-run -a npm run test:browser -w @coco-tools/converter-toolbox
 
 测试校验固定 SHA-256，显式启用 Lombok 注解处理器，验证 Lombok 单独开启及结合 Jackson 时的字段类型、访问器和映射。已有 JAR 时可离线执行，普通 Node 测试不会下载 JAR。
 
+Java 标识符字符表固定为 JDK 21 的 Unicode 15 字母与十进制数字范围，来源是 JDK `Character.isLetter` / `DECIMAL_DIGIT_NUMBER`。以下命令使用 JDK 21 枚举全部 Unicode 码点，核对现有表；普通 Node 测试也执行该核对：
+
+```bash
+node --experimental-strip-types tools/converter-toolbox/scripts/generate-java-identifiers.mts --check
+```
+
+确需重新生成时将 `--check` 改为 `--write`，并审阅 diff。脚本拒绝使用其他 JDK 主版本，生成器和 Java 仅用于开发验证，不进入扩展包。
+
+扩展最低支持 Chrome 120，与 Vite 构建目标和 Manifest 的 `minimum_chrome_version` 一致。工作台身份 API 意外不可用时会安全新建标签页；不能确认身份时不会导航已有页面。
+
 ## 性能检查
 
 对 JSON 格式化、Java 生成、YAML → JSON 和 JSON → YAML 分别测量 1 / 10 / 20 MB 输入。每项使用新的 Node 子进程，不预热、不重试：

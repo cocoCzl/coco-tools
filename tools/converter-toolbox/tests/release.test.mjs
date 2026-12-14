@@ -8,6 +8,7 @@ test('Manifest 仅申请偏好存储权限', async () => {
     await readFile(new URL('../public/manifest.json', import.meta.url), 'utf8'),
   )
   assert.deepEqual(manifest.permissions, ['storage'])
+  assert.equal(manifest.minimum_chrome_version, '120')
   assert.equal(manifest.content_scripts, undefined)
   assert.deepEqual(manifest.icons, {
     16: 'icons/icon16.png',

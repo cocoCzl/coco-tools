@@ -12,6 +12,8 @@ assert.equal(
   '源码 Manifest 版本不一致；请运行 npm run version。',
 )
 assert.equal(manifest.manifest_version, 3)
+assert.equal(manifest.minimum_chrome_version, '120')
+assert.equal(source.minimum_chrome_version, manifest.minimum_chrome_version)
 assert.deepEqual(manifest.permissions, ['storage'])
 for (const field of [
   'host_permissions',

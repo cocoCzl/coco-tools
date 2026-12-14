@@ -28,9 +28,11 @@ export function assertInputLimit(value: string): void {
     throw new ToolError('INPUT_TOO_LARGE', '输入不能超过 20 MiB。')
 }
 
-export function assertOutputLimit(value: string): void {
-  if (utf8Bytes(value) > OUTPUT_LIMIT_BYTES)
+export function assertOutputLimit(value: string): number {
+  const bytes = utf8Bytes(value)
+  if (bytes > OUTPUT_LIMIT_BYTES)
     throw new ToolError('OUTPUT_TOO_LARGE', '转换结果超过 40 MiB，请缩小输入后重试。')
+  return bytes
 }
 
 /** Collects output in medium chunks so token-heavy documents do not create millions of strings. */
@@ -49,6 +51,11 @@ export class LimitedWriter {
   finish(): string {
     this.flush()
     return this.chunks.join('')
+  }
+
+  get byteLength(): number {
+    this.flush()
+    return this.bytes
   }
 
   private flush(): void {

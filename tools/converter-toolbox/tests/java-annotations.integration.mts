@@ -28,9 +28,9 @@ test('真实 Lombok 1.18.38 注解处理器：单独及结合 Jackson 2.19.2，�
   try {
     for (const useJackson of [false, true]) {
       const classpath = [resolve(lombok), ...(useJackson ? [resolve(jackson)] : [])].join(delimiter)
-      for (const rootClassName of ['String', 'List', 'Data', 'JsonProperty']) {
+      for (const rootClassName of ['String', 'List', 'Data', 'JsonProperty', 'm²']) {
         const result = generateJava(
-          '{"string":{"x":1},"object":{"x":1},"list":{"x":1},"data":{"x":1},"jsonProperty":{"x":1},"s":"abc","i":1,"l":9007199254740993,"b":true,"items":[{"name":"first"},{"active":true}],"matrix":[[{"value":1}]],"huge":9223372036854775808,"decimal":1.234567890123456789,"class":"c","get-class":"g","ß":"s","ss":"ss","xY":"upper","Xy":"lower"}',
+          '{"string":{"x":1},"object":{"x":1},"list":{"x":1},"data":{"x":1},"jsonProperty":{"x":1},"s":"abc","i":1,"l":9007199254740993,"b":true,"items":[{"name":"first"},{"active":true}],"matrix":[[{"value":1}]],"huge":9223372036854775808,"decimal":1.234567890123456789,"class":"c","get-class":"g","ß":"s","ss":"ss","xY":"upper","Xy":"lower","m²":1,"m":2,"m2":3,"中文":4,"nested²":{"İ":1},"\u1c89":1,"ƛ":1,"ɟ":1}',
           { rootClassName, lombok: true, jackson: useJackson },
         )
         const root = result.fileName!.slice(0, -5)
@@ -54,7 +54,7 @@ public class Verify {
     check(root, "huge", java.math.BigInteger.class);
     check(root, "decimal", java.math.BigDecimal.class);
     verifyAccessors(root);
-    ${useJackson ? 'if (!root.getDeclaredField("classValue").getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value().equals("class")) throw new AssertionError("JSON mapping");' : ''}
+    ${useJackson ? 'if (!root.getDeclaredField("classValue").getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value().equals("class")) throw new AssertionError("JSON mapping"); if (!root.getDeclaredField("m").getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value().equals("m²")) throw new AssertionError("superscript mapping");' : ''}
   }
   static void check(Class<?> type, String name, Class<?> expected) throws Exception {
     if (type.getDeclaredField(name).getType() != expected) throw new AssertionError(name);

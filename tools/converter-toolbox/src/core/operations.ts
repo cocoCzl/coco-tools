@@ -1,16 +1,29 @@
 import {
   formatJson as formatLosslessJson,
   minifyJson as minifyLosslessJson,
+  locate,
 } from './lossless-json.ts'
 import { generateJavaDataClass } from './java.ts'
 import { jsonToYamlSubset } from './yaml-subset.ts'
 import { parseCompactJson, RawNumber, isCompactObject } from './compact-json.ts'
 import { ToolError } from './errors.ts'
-import { assertInputLimit, assertOutputLimit, LimitedWriter } from './limits.ts'
+import {
+  assertInputLimit,
+  assertOutputLimit,
+  LimitedWriter,
+  OUTPUT_LIMIT_BYTES,
+  utf8Bytes,
+} from './limits.ts'
 import type { OperationId, OperationOptions } from './protocol.ts'
 import { yamlSubsetToJson } from './yaml-to-json.ts'
 
-export type Result = { output: string; warnings?: string[]; fileName?: string; mimeType?: string }
+export type Result = {
+  output: string
+  outputBytes?: number
+  warnings?: string[]
+  fileName?: string
+  mimeType?: string
+}
 
 export class ConverterError extends Error {
   constructor(message: string) {
@@ -48,7 +61,25 @@ function displayJsonError(error: unknown): Error {
 }
 
 export function escapeJson(input: string, escapeNonAscii = false): Result {
-  if (!escapeNonAscii) return { output: JSON.stringify(input) }
+  if (!escapeNonAscii) {
+    let bytes = utf8Bytes(input) + 2
+    for (let index = 0; index < input.length; index++) {
+      const code = input.charCodeAt(index)
+      if (code === 34 || code === 92 || [8, 9, 10, 12, 13].includes(code)) bytes++
+      else if (code < 32) bytes += 5
+      else if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        input.charCodeAt(index + 1) >= 0xdc00 &&
+        input.charCodeAt(index + 1) <= 0xdfff
+      )
+        index++
+      else if (code >= 0xd800 && code <= 0xdfff) bytes += 3
+      if (bytes > OUTPUT_LIMIT_BYTES)
+        throw new ToolError('OUTPUT_TOO_LARGE', '转换结果超过 40 MiB，请缩小输入后重试。')
+    }
+    return { output: JSON.stringify(input) }
+  }
   const writer = new LimitedWriter()
   writer.write('"')
   for (const char of input) {
@@ -69,33 +100,108 @@ export function unescapeJson(input: string): Result {
   return { output: value }
 }
 
-function decode(value: string): string {
+function decode(raw: string, source: string, offset: number, fullUrl = false): string {
+  // WHATWG URL parsing removes ASCII tabs/newlines and converts isolated surrogates to U+FFFD.
+  // Keep the raw component for diagnostics instead of using normalized URL offsets.
+  const value = fullUrl
+    ? raw
+        .replace(
+          /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g,
+          '\ufffd',
+        )
+        .replace(/[\t\r\n]/g, '')
+    : raw
+  const location = (index: number) => {
+    if (!fullUrl) return locate(source, offset + index)
+    let original = 0
+    for (let normalized = 0; original < raw.length; original++) {
+      if (raw[original] === '\t' || raw[original] === '\r' || raw[original] === '\n') continue
+      if (normalized++ === index) break
+    }
+    return locate(source, offset + original)
+  }
   for (let index = 0; index < value.length; index += 1)
     if (value[index] === '%' && !/^[0-9a-f]{2}$/i.test(value.slice(index + 1, index + 3)))
-      throw new ConverterError(`位置 ${index + 1} 存在非法百分号编码。`)
+      throw new ToolError('INVALID_QUERY_ENCODING', '存在非法百分号编码。', location(index))
   try {
     return decodeURIComponent(value.replace(/\+/g, ' '))
   } catch {
-    throw new ConverterError('查询参数包含无效的 UTF-8 百分号编码。')
+    // Only inspect code points on the error path; report the first invalid encoded sequence.
+    for (let index = 0; index < value.length; index += 1) {
+      if (value[index] !== '%') continue
+      const byte = parseInt(value.slice(index + 1, index + 3), 16)
+      const length =
+        byte < 0x80
+          ? 1
+          : byte >= 0xc2 && byte <= 0xdf
+            ? 2
+            : byte >= 0xe0 && byte <= 0xef
+              ? 3
+              : byte >= 0xf0 && byte <= 0xf4
+                ? 4
+                : 0
+      try {
+        const token = value.slice(index, index + length * 3)
+        if (!length || !new RegExp(`^(?:%[0-9a-f]{2}){${length}}$`, 'i').test(token))
+          throw new Error()
+        decodeURIComponent(token)
+      } catch {
+        throw new ToolError(
+          'INVALID_QUERY_ENCODING',
+          '查询参数包含无效的 UTF-8 百分号编码。',
+          location(index),
+        )
+      }
+      index += length * 3 - 1
+    }
+    throw new ToolError(
+      'INVALID_QUERY_ENCODING',
+      '查询参数包含无效的 UTF-8 百分号编码。',
+      location(0),
+    )
   }
 }
 
 export function queryToJson(input: string): Result {
-  const text = input.trim()
+  let text = input.trim()
   if (!text) throw new ConverterError('请输入 URL 或查询字符串。')
-  let query = text
-  if (/^[a-z][a-z\d+.-]*:\/\//i.test(text)) {
+  let base = input.length - input.trimStart().length
+  // URL parsing trims C0 controls and ASCII space at the whole URL's boundaries only.
+  // Keep the existing trim rule for plain queries and retain original offsets for errors.
+  const urlText = text.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '')
+  const fullUrl = /^[a-z][a-z\d+.-]*:\/\//i.test(urlText)
+  if (fullUrl) {
+    base += text.length - text.replace(/^[\u0000-\u0020]+/, '').length
+    text = urlText
+  }
+  let start = text.startsWith('?') ? 1 : 0
+  const fragment = text.indexOf('#')
+  const end = fragment < 0 ? text.length : fragment
+  if (fullUrl) {
     try {
-      query = new URL(text).search.slice(1)
+      new URL(text)
+      const question = text.indexOf('?')
+      start = question >= 0 && question < end ? question + 1 : end
     } catch {
       throw new ConverterError('请输入合法的完整 URL。')
     }
-  } else query = (text.startsWith('?') ? text.slice(1) : text).split('#', 1)[0]
+  }
+  const query = text.slice(start, end)
+  base += start
   const output: Record<string, string | string[]> = Object.create(null)
+  let offset = base
   for (const pair of query ? query.split('&') : []) {
+    const pairOffset = offset
+    offset += pair.length + 1
+    if (!pair || (fullUrl && !pair.replace(/[\t\r\n]/g, ''))) continue
     const at = pair.indexOf('=')
-    const key = decode(at < 0 ? pair : pair.slice(0, at))
-    const value = decode(at < 0 ? '' : pair.slice(at + 1))
+    const key = decode(at < 0 ? pair : pair.slice(0, at), input, pairOffset, fullUrl)
+    const value = decode(
+      at < 0 ? '' : pair.slice(at + 1),
+      input,
+      pairOffset + (at < 0 ? pair.length : at + 1),
+      fullUrl,
+    )
     const old = output[key]
     if (old === undefined) output[key] = value
     else if (Array.isArray(old)) old.push(value)
@@ -107,7 +213,18 @@ export function queryToJson(input: string): Result {
 export function jsonToQuery(input: string): Result {
   const data = parseCompactJson(input)
   if (!isCompactObject(data)) throw new ConverterError('JSON 转 URL 参数时，根节点必须是对象。')
-  const params = new URLSearchParams()
+  const writer = new LimitedWriter()
+  let first = true
+  const encode = (text: string) => {
+    for (let start = 0; start < text.length;) {
+      let end = Math.min(start + 8192, text.length)
+      // Do not split a UTF-16 pair between independently encoded chunks.
+      const last = text.charCodeAt(end - 1)
+      if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--
+      writer.write(new URLSearchParams([['', text.slice(start, end)]]).toString().slice(1))
+      start = end
+    }
+  }
   const warnings: string[] = []
   for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
     const values = Array.isArray(value) ? value : [value]
@@ -118,13 +235,14 @@ export function jsonToQuery(input: string): Result {
     for (const item of values) {
       if (item !== null && typeof item === 'object' && !(item instanceof RawNumber))
         throw new ConverterError(`字段“${key}”包含嵌套对象或数组，暂不支持。`)
-      params.append(
-        key,
-        item instanceof RawNumber ? item.raw : item === null ? 'null' : String(item),
-      )
+      if (!first) writer.write('&')
+      first = false
+      encode(key)
+      writer.write('=')
+      encode(item instanceof RawNumber ? item.raw : item === null ? 'null' : String(item))
     }
   }
-  return { output: params.toString(), warnings }
+  return { output: writer.finish(), outputBytes: writer.byteLength, warnings }
 }
 
 export function yamlToJson(input: string): Result {
@@ -203,11 +321,12 @@ export function runOperation(
     default:
       throw new ConverterError('未知转换操作。')
   }
-  assertOutputLimit(result.output)
+  const outputBytes = result.outputBytes ?? assertOutputLimit(result.output)
   const json = ['format', 'minify', 'escape', 'query', 'yaml-json'].includes(operation)
   const yaml = ['json-yaml', 'yaml-format'].includes(operation)
   return {
     ...result,
+    outputBytes,
     fileName: result.fileName ?? (json ? 'result.json' : yaml ? 'result.yaml' : 'result.txt'),
     mimeType: json
       ? 'application/json;charset=utf-8'

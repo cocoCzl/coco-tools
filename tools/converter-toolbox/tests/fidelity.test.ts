@@ -35,6 +35,137 @@ function semantic(value: CompactJson): unknown {
 }
 const meaning = (text: string) => semantic(parseCompactJson(text))
 
+test('YAML 单独短横线可作映射键，不误判为紧凑嵌套序列', () => {
+  for (const [source, expected] of [
+    ['-: 1', '{"-":1}'],
+    ['- -: a', '[{"-":"a"}]'],
+    ['parent:\n  -: 1', '{"parent":{"-":1}}'],
+    ['"-": "- 1"', '{"-":"- 1"}'],
+    ['- -1\n- a-b\n- "- 1"', '[-1,"a-b","- 1"]'],
+  ]) {
+    assert.deepEqual(meaning(runOperation('yaml-json', source).output), meaning(expected))
+    assert.deepEqual(
+      meaning(yamlToJson(runOperation('yaml-format', source).output).output),
+      meaning(expected),
+    )
+  }
+  for (const source of ['- - 1', '- - a: 1', 'a: - b'])
+    for (const operation of ['yaml-json', 'yaml-format'] as const)
+      assert.throws(() => runOperation(operation, source), /紧凑嵌套序列/)
+})
+
+test('YAML LF、CRLF、CR 与混合换行不会因注释丢失字段，保留 BOM 和数字精度', () => {
+  for (const newline of ['\n', '\r\n', '\r']) {
+    const source = `\uFEFFa: 9007199254740993${newline}# aux${newline}b: [1.234567890123456789, -0]${newline}`
+    const expected = parseCompactJson('{"a":9007199254740993,"b":[1.234567890123456789,-0]}')
+    assert.deepEqual(parseCompactJson(runOperation('yaml-json', source).output), expected)
+    assert.deepEqual(
+      parseCompactJson(yamlToJson(runOperation('yaml-format', source).output).output),
+      expected,
+    )
+    assert.deepEqual(JSON.parse(yamlToJson(`-   a: 1${newline}    b: 2`).output), [{ a: 1, b: 2 }])
+    assert.deepEqual(JSON.parse(yamlToJson(`{"items": []${newline}}`).output), { items: [] })
+    for (const operation of ['yaml-json', 'yaml-format'] as const)
+      assert.throws(
+        () => runOperation(operation, `[]${newline}# aux${newline}extra: 1`),
+        /多余内容/,
+      )
+  }
+  for (const source of ['a: 1\r# aux\rb: 2', 'a: 1\r# aux\nb: 2\r\n# end']) {
+    assert.deepEqual(JSON.parse(runOperation('yaml-json', source).output), { a: 1, b: 2 })
+    assert.deepEqual(JSON.parse(yamlToJson(runOperation('yaml-format', source).output).output), {
+      a: 1,
+      b: 2,
+    })
+  }
+})
+
+test('YAML 三种换行的原始错误索引和行列正确，CRLF 只算一次换行', () => {
+  for (const newline of ['\n', '\r\n', '\r']) {
+    for (const [source, index, line, column] of [
+      [
+        `\uFEFFa: 1${newline}# aux${newline}b: *bad`,
+        `\uFEFFa: 1${newline}# aux${newline}b: `.length,
+        3,
+        4,
+      ],
+      [`a: 1${newline}\tchild: 2`, `a: 1${newline}`.length, 2, 1],
+      [`a: 1${newline}a: 2`, `a: 1${newline}`.length, 2, 1],
+      [`{"a":1,${newline}"a":2}`, `{"a":1,${newline}`.length, 2, 1],
+    ] as const) {
+      for (const operation of ['yaml-json', 'yaml-format'] as const)
+        assert.throws(
+          () => runOperation(operation, source),
+          (error: unknown) =>
+            error instanceof ToolError &&
+            error.location?.index === index &&
+            error.location.line === line &&
+            error.location.column === column,
+        )
+    }
+  }
+  const mixed = '\uFEFFa: 1\r# aux\nb: 2\r\nc: *bad'
+  for (const operation of ['yaml-json', 'yaml-format'] as const)
+    assert.throws(
+      () => runOperation(operation, mixed),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.location?.index === mixed.indexOf('*') &&
+        error.location.line === 4 &&
+        error.location.column === 4,
+    )
+  const source = Array.from(
+    { length: MAX_NESTING_DEPTH + 2 },
+    (_, i) => `${'  '.repeat(i)}a:`,
+  ).join('\r')
+  for (const operation of ['yaml-json', 'yaml-format'] as const)
+    assert.throws(() => runOperation(operation, source), /512 层/)
+})
+
+test('YAML 紧凑嵌套序列明确拒绝，定位第二个短横线并给出换行示例', () => {
+  for (const source of ['- - 1\n- - 2', '- - a: 1', 'a: - b'])
+    for (const operation of ['yaml-json', 'yaml-format'] as const)
+      assert.throws(
+        () => runOperation(operation, source),
+        (error: unknown) =>
+          error instanceof ToolError &&
+          error.location?.index === (source.startsWith('-') ? 2 : 3) &&
+          /换行/.test(error.message),
+      )
+  assert.deepEqual(JSON.parse(yamlToJson('- "- 1"\n- -1\n- a-b\n-\n  - 2').output), [
+    '- 1',
+    -1,
+    'a-b',
+    [2],
+  ])
+})
+
+test('YAML 多行 JSON 根、BOM 及紧凑映射实际缩进保留语义和原始位置', () => {
+  for (const [source, expected] of [
+    ['{"items": []\n}', { items: [] }],
+    ['[{"a":1}\n]', [{ a: 1 }]],
+    ['\uFEFFa: 1\r\nb: 2', { a: 1, b: 2 }],
+    ['-   a: 1\n    b: 2', [{ a: 1, b: 2 }]],
+    ['[1] # comment', [1]],
+    ['\uFEFF{"a": 1\n}', { a: 1 }],
+  ] as const) {
+    assert.deepEqual(JSON.parse(yamlToJson(source).output), expected)
+    assert.deepEqual(JSON.parse(yamlToJson(formatYaml(source).output).output), expected)
+  }
+  for (const source of ['{"a": []\n} garbage', '[{"a":1,"a":2}\n]', '-   a: 1\n  b: 2'])
+    for (const operation of ['yaml-json', 'yaml-format'] as const)
+      assert.throws(() => runOperation(operation, source))
+  const source = '\uFEFFa: 1\r\nb: *bad'
+  assert.throws(
+    () => yamlToJson(source),
+    (error: unknown) =>
+      error instanceof ToolError &&
+      error.location?.index === source.indexOf('*') &&
+      error.location.line === 2 &&
+      error.location.column === 4,
+  )
+})
+
 const cases = [
   '{"id":9007199254740993,"s":"9007199254740993"}',
   '{"a":{},"b":[],"c":[{},[],{"x":[]}]}',
@@ -221,6 +352,7 @@ test('结果下载元数据依据成功操作而定', () => {
     ['java', '{}', 'Root.java', 'text/x-java-source'],
   ] as const) {
     const result = runOperation(op, input)
+    assert.equal(result.outputBytes, Buffer.byteLength(result.output))
     assert.equal(result.fileName, file)
     assert.ok(result.mimeType?.startsWith(mime))
   }

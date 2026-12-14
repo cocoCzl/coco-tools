@@ -25,6 +25,141 @@ import {
   OUTPUT_LIMIT_BYTES,
   utf8Bytes,
 } from '../src/core/limits.ts'
+import { ToolError } from '../src/core/errors.ts'
+
+test('完整 URL 只裁掉首尾 C0 和空格，保留内部、fragment 前及编码的控制字符', () => {
+  const sources = [
+    'https://example.test/?a=ok\u0000',
+    'https://example.test/?a=ok\u001f',
+    'https://example.test/?a=x \u0000',
+    '\u0000\u001f https://example.test/?a=ok\u0000',
+    'https://example.test/?a=x\u0000y',
+    'https://example.test/?a=x \u0000#fragment',
+    'https://example.test/?a=x\u001f&b=1',
+    'https://example.test/?a=x\u0000#\u001f',
+    'https://example.test/?a=%00',
+    'https://example.test/?a=x%20%00',
+    ...Array.from(
+      { length: 32 },
+      (_, code) => `https://example.test/?a=x ${String.fromCharCode(code)}`,
+    ),
+  ]
+  for (const source of sources)
+    assert.deepEqual(
+      JSON.parse(queryToJson(source).output),
+      Object.fromEntries(new URL(source).searchParams),
+      JSON.stringify(source),
+    )
+  for (const [source, expected] of [
+    ['a=ok\u0000', { a: 'ok\u0000' }],
+    ['a=x \u0000', { a: 'x \u0000' }],
+    ['\u0000a=ok', { '\u0000a': 'ok' }],
+  ] as const)
+    assert.deepEqual(JSON.parse(queryToJson(source).output), expected)
+  for (const source of [
+    '\u0000https://example.test/?a=%XY\u001f',
+    '\u0000\r\nhttps://example.test/?a=%FF\u0000',
+  ])
+    assert.throws(
+      () => queryToJson(source),
+      (error: unknown) =>
+        error instanceof ToolError && error.location?.index === source.indexOf('%'),
+    )
+})
+
+test('查询参数跳过空片段，保留显式空键、空值、顺序及原型键', () => {
+  assert.deepEqual(
+    JSON.parse(queryToJson(' ?a=1&&b=2&=x&flag&a=&q=中文+%2B&__proto__=ok&#fragment').output),
+    { a: ['1', ''], b: '2', '': 'x', flag: '', q: '中文 +', ['__proto__']: 'ok' },
+  )
+  assert.deepEqual(JSON.parse(queryToJson('https://example.test/path?a=1&&b=2&#f').output), {
+    a: '1',
+    b: '2',
+  })
+})
+
+test('分段 URL 编码与浏览器表单规则一致，包含块边界、代理对和孤立代理项', () => {
+  for (const value of ['a'.repeat(8191) + '😀中', '\ud800', '\udc00', " ~!'()*&=+%\n"]) {
+    const input = { ['键'.repeat(3000)]: [value, ''] }
+    const expected = new URLSearchParams()
+    for (const item of Object.values(input)[0]) expected.append(Object.keys(input)[0], item)
+    assert.equal(jsonToQuery(JSON.stringify(input)).output, expected.toString())
+  }
+  assert.throws(
+    () => runOperation('url', JSON.stringify({ q: '&'.repeat(15 * 1024 ** 2) })),
+    /40 MiB/,
+  )
+})
+
+test('默认 JSON 转义预算保留所有控制字符、Unicode 与代理项语义', () => {
+  for (const text of ['\u0000\b\t\n\f\r"\\', '中😀é', '\ud800x\udc00', '\u2028\u2029'])
+    assert.equal(escapeJson(text).output, JSON.stringify(text))
+  assert.throws(() => runOperation('escape', '\n'.repeat(INPUT_LIMIT_BYTES)), /40 MiB/)
+})
+
+test('查询编码错误定位原文中的键或值，包含 UTF-8 错误', () => {
+  for (const source of [
+    'a=1&test=%XY',
+    '  ?a=1&test=%XY#f',
+    'https://example.test/中?a=1&a=%XY#f',
+    'a=1&%XY=x',
+    'x=%E4%B8',
+    'x=%41%E4%B8',
+    'x=%FF',
+    'x=%ED%A0%80',
+  ]) {
+    const at = source.includes('%XY')
+      ? source.indexOf('%XY')
+      : source.includes('%41')
+        ? source.indexOf('%E4')
+        : source.indexOf('%')
+    assert.throws(
+      () => queryToJson(source),
+      (error: unknown) =>
+        error instanceof ToolError &&
+        error.location?.index === at &&
+        error.location.column === at + 1,
+    )
+  }
+})
+
+test('完整 URL 保留浏览器的控制字符与代理项规范化，错误位置仍指向原文', () => {
+  for (const input of [
+    'https://example.test/?a=x\ny',
+    'https://example.test/?a=%\n41',
+    'https://example.test/?a=\ud800',
+    'https://example.test/?a=x\t&b=%E4\r%B8\n%AD',
+    'https://example.test/?a=1&\t&b=2&\r\n',
+    'https://example.test/?\t',
+    'https://example.test/?a=\ud800\t\udc00',
+  ]) {
+    assert.deepEqual(
+      JSON.parse(queryToJson(input).output),
+      Object.fromEntries(new URL(input).searchParams),
+    )
+  }
+  assert.deepEqual(JSON.parse(queryToJson('a=x\ny').output), { a: 'x\ny' })
+  const source = 'https://example.test/?a=%\n41%XY'
+  assert.throws(
+    () => queryToJson(source),
+    (error: unknown) =>
+      error instanceof ToolError && error.location?.index === source.indexOf('%XY'),
+  )
+})
+
+test('Worker 结果携带精确 UTF-8 字节数，URL 扩张可超输入限但不超输出限', () => {
+  for (const source of [
+    'a'.repeat(INPUT_LIMIT_BYTES - 2),
+    'a'.repeat(INPUT_LIMIT_BYTES - 1),
+    '中😀',
+  ]) {
+    const result = runOperation('escape', source)
+    assert.equal(result.outputBytes, Buffer.byteLength(result.output))
+  }
+  const result = runOperation('url', JSON.stringify({ q: '&'.repeat(7 * 1024 * 1024) }))
+  assert.equal(result.outputBytes, 22_020_098)
+  assert.ok(result.outputBytes! > INPUT_LIMIT_BYTES)
+})
 
 test('格式化与压缩保留 JSON 原始数字和转义标记', () => {
   const input = '{"id":900719925474099312345,"rate":1.00,"scientific":1e+3,"text":"\\u4e2d\\u6587"}'
@@ -43,6 +178,12 @@ test('严格 JSON 拒绝重复字段并提供位置', () => {
 test('JSON 转义和反转义保持中文默认可读', () => {
   assert.equal(escapeJson('a\n中文').output, '"a\\n中文"')
   assert.equal(unescapeJson('"a\\n中文"').output, 'a\n中文')
+})
+
+test('核心 JSON 转义不修改 CRLF、CR 或 LF，界面换行策略不影响原文语义', () => {
+  const source = '中文😀\r\nnext\rline\nend'
+  assert.equal(runOperation('escape', source).output, JSON.stringify(source))
+  assert.equal(runOperation('unescape', JSON.stringify(source)).output, source)
 })
 
 test('核心 JSON 格式化和压缩拒绝空输入', () => {

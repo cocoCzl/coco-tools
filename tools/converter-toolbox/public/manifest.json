@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "120",
   "name": "转换工具箱",
   "version": "1.0.0",
   "description": "本地、离线、轻量的数据与时间转换工具。",

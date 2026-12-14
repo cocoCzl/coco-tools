@@ -1,5 +1,7 @@
 import { ToolError } from './errors.ts'
 import { isCompactObject, RawNumber, visitRootObjects, type CompactJson } from './compact-json.ts'
+import { LimitedWriter } from './limits.ts'
+import { nonJavaWordCharacters } from './java-identifiers.ts'
 
 export type JavaOptions = {
   rootClassName?: string
@@ -7,10 +9,22 @@ export type JavaOptions = {
   jackson?: boolean
   lombok?: boolean
 }
-export type JavaResult = { output: string; warnings: string[]; fileName: string }
+export type JavaResult = {
+  output: string
+  outputBytes: number
+  warnings: string[]
+  fileName: string
+}
 type Type = { name: string; model?: Model; item?: Type }
 type Field = { original: string; name: string; type: Type }
-type Model = { name: string; fields: Field[] }
+type Model = {
+  name: string
+  fields: Field[]
+  byKey: Map<string, Field>
+  used: Set<string>
+  accessors: Set<string>
+  suffixes: Map<string, number>
+}
 type Context = { warnings: string[]; classNames: Set<string> }
 type InferenceHint = { name: string; label: string }
 const reservedTypes = [
@@ -103,36 +117,58 @@ export function generateJavaDataClass(input: string, options: JavaOptions = {}):
   }
   const context: Context = { warnings: [], classNames: new Set(reservedTypes) }
   const rootName = unique(requestedName, context.classNames)
+  if (options.rootClassName?.trim() && requestedName !== options.rootClassName.trim())
+    context.warnings.push(`根类“${options.rootClassName.trim()}”已规范化为“${requestedName}”。`)
   if (rootName !== requestedName)
     context.warnings.push(`根类“${requestedName}”与 Java 类型冲突，已改为“${rootName}”。`)
-  const root: Model = { name: rootName, fields: [] }
+  const root = createModel(rootName)
   visitRootObjects(input, (object) => mergeObject(root, object, context))
   for (const field of root.fields) warnUnknown(field.type, field.original, context)
   if (!root.fields.length) context.warnings.push('根对象没有可推断字段，已生成空数据类。')
   const jackson = options.jackson ?? true
   const lombok = options.lombok ?? false
   return {
-    output: render(root, packageName, jackson, lombok, context.warnings),
+    ...render(root, packageName, jackson, lombok, context.warnings),
     warnings: [...new Set(context.warnings)],
     fileName: `${rootName}.java`,
   }
 }
 
-function mergeObject(model: Model, object: { [key: string]: CompactJson }, context: Context): void {
-  const used = new Set(model.fields.map((field) => field.name))
+function createModel(name: string): Model {
   // Lombok suppresses accessors case-insensitively, unlike javac method overload lookup.
-  const accessors = new Set(['CLASS', ...model.fields.map((field) => accessorName(field.name))])
+  return {
+    name,
+    fields: [],
+    byKey: new Map(),
+    used: new Set(),
+    accessors: new Set(['CLASS']),
+    suffixes: new Map(),
+  }
+}
+function mergeObject(model: Model, object: { [key: string]: CompactJson }, context: Context): void {
+  const rejected: string[] = []
   for (const [original, value] of Object.entries(object)) {
     const hint = { name: original, label: original }
-    const existing = model.fields.find((field) => field.original === original)
+    const existing = model.byKey.get(original)
     if (existing) existing.type = mergeType(existing.type, value, hint, context)
     else {
-      let name = unique(fieldName(original), used)
-      while (accessors.has(accessorName(name))) name = unique(`${name}Value`, used)
-      accessors.add(accessorName(name))
+      let name = unique(fieldName(original), model.used, model.suffixes)
+      while (model.accessors.has(accessorName(name))) {
+        rejected.push(name)
+        name = unique(`${name}Value`, model.used, model.suffixes)
+      }
+      model.accessors.add(accessorName(name))
       if (name !== original) context.warnings.push(`字段“${original}”已规范化为“${name}”。`)
-      model.fields.push({ original, name, type: inferValue(value, hint, context) })
+      const field = { original, name, type: inferValue(value, hint, context) }
+      model.fields.push(field)
+      model.byKey.set(original, field)
     }
+  }
+  // The original allocator reserved rejected candidates only for this one object.
+  // Cached suffixes may have scanned those temporary reservations; discard them too.
+  if (rejected.length) {
+    for (const name of rejected) model.used.delete(name)
+    model.suffixes.clear()
   }
 }
 function arrayItemHint(field: InferenceHint): InferenceHint {
@@ -152,7 +188,7 @@ function inferValue(value: CompactJson, field: InferenceHint, context: Context):
   const base = className(field.name, 'NestedObject')
   const name = unique(base, context.classNames)
   if (name !== base) context.warnings.push(`内部类“${base}”已调整为“${name}”以避免名称冲突。`)
-  const model: Model = { name, fields: [] }
+  const model = createModel(name)
   mergeObject(model, value, context)
   return { name, model }
 }
@@ -217,31 +253,46 @@ function render(
   jackson: boolean,
   lombok: boolean,
   warnings: string[],
-): string {
+): { output: string; outputBytes: number } {
   const imports = new Set<string>()
   visit(root, (type) => {
     if (type.name === 'List') imports.add('java.util.List')
     if (type.name === 'BigInteger') imports.add('java.math.BigInteger')
     if (type.name === 'BigDecimal') imports.add('java.math.BigDecimal')
   })
-  const renamed = models(root)
-    .flatMap((item) => item.fields)
-    .some((field) => field.name !== field.original)
+  const renamed = models(root).some((item) =>
+    item.fields.some((field) => field.name !== field.original),
+  )
   if (jackson && renamed) imports.add('com.fasterxml.jackson.annotation.JsonProperty')
   if (!jackson && renamed)
     warnings.push('Jackson 已关闭，规范化字段可能需要手工配置原始 JSON 映射。')
   if (lombok) imports.add('lombok.Data')
-  return [
-    ...(packageName ? [`package ${packageName};`, ''] : []),
-    ...(imports.size
-      ? [...imports]
-          .sort()
-          .map((item) => `import ${item};`)
-          .concat('')
-      : []),
-    classSource(root, jackson, lombok, 0, false),
-    '',
-  ].join('\n')
+  const writer = new LimitedWriter()
+  if (packageName) writer.write(`package ${packageName};\n\n`)
+  if (imports.size)
+    writer.write(
+      [...imports]
+        .sort()
+        .map((item) => `import ${item};\n`)
+        .join('') + '\n',
+    )
+  let started = false
+  let blanks = 0
+  const line = (...parts: string[]) => {
+    if (!parts.length) {
+      blanks++
+      return
+    }
+    if (started) writer.write('\n'.repeat(blanks + 1))
+    blanks = 0
+    started = true
+    for (const part of parts) writer.write(part)
+  }
+  classSource(root, jackson, lombok, 0, false, line, () => {
+    blanks = 0
+  })
+  writer.write('\n')
+  return { output: writer.finish(), outputBytes: writer.byteLength }
 }
 function classSource(
   item: Model,
@@ -249,34 +300,44 @@ function classSource(
   lombok: boolean,
   depth: number,
   isNested: boolean,
-): string {
+  line: (...parts: string[]) => void,
+  trim: () => void,
+): void {
   const pad = '    '.repeat(depth),
     body = '    '.repeat(depth + 1)
-  const lines = [
-    ...(lombok ? [`${pad}@Data`] : []),
-    `${pad}public ${isNested ? 'static ' : ''}class ${item.name} {`,
-  ]
+  if (lombok) line(`${pad}@Data`)
+  line(`${pad}public ${isNested ? 'static ' : ''}class `, item.name, ' {')
   for (const field of item.fields) {
     if (jackson && field.name !== field.original)
-      lines.push(`${body}@JsonProperty(${JSON.stringify(field.original)})`)
-    lines.push(`${body}private ${typeSource(field.type)} ${field.name};`, '')
+      line(`${body}@JsonProperty(`, JSON.stringify(field.original), ')')
+    line(`${body}private ${typeSource(field.type)} `, field.name, ';')
+    line()
   }
   if (!lombok)
     for (const field of item.fields) {
       const cap = field.name[0].toUpperCase() + field.name.slice(1),
         type = typeSource(field.type)
-      lines.push(
-        `${body}public ${type} get${cap}() { return ${field.name}; }`,
-        '',
-        `${body}public void set${cap}(${type} ${field.name}) { this.${field.name} = ${field.name}; }`,
-        '',
+      line(`${body}public ${type} get`, cap, '() { return ', field.name, '; }')
+      line()
+      line(
+        `${body}public void set`,
+        cap,
+        `(${type} `,
+        field.name,
+        ') { this.',
+        field.name,
+        ' = ',
+        field.name,
+        '; }',
       )
+      line()
     }
-  for (const child of children(item))
-    lines.push(classSource(child, jackson, lombok, depth + 1, true), '')
-  while (lines.at(-1) === '') lines.pop()
-  lines.push(`${pad}}`)
-  return lines.join('\n')
+  for (const child of children(item)) {
+    classSource(child, jackson, lombok, depth + 1, true, line, trim)
+    line()
+  }
+  trim()
+  line(`${pad}}`)
 }
 function typeSource(type: Type): string {
   return type.name === 'List'
@@ -302,24 +363,27 @@ function walk(type: Type, fn: (type: Type) => void) {
   if (type.item) walk(type.item, fn)
   if (type.model) visit(type.model, fn)
 }
-function unique(base: string, used: Set<string>): string {
+function unique(base: string, used: Set<string>, suffixes?: Map<string, number>): string {
   let value = base,
-    suffix = 2
+    suffix = suffixes?.get(base) ?? 2
   while (used.has(value)) value = `${base}${suffix++}`
+  suffixes?.set(base, suffix)
   used.add(value)
   return value
 }
 function words(value: string): string[] {
   const text = value
     .replace(/([\p{Ll}\d])([\p{Lu}])/gu, '$1 $2')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(nonJavaWordCharacters, ' ')
     .trim()
   return text ? text.split(/\s+/u) : []
 }
 function className(value: string, fallback: string): string {
   let result =
     words(value)
-      .map((part) => part[0].toLocaleUpperCase() + part.slice(1).toLocaleLowerCase())
+      .map((part) =>
+        (part[0].toUpperCase() + part.slice(1).toLowerCase()).replace(nonJavaWordCharacters, ''),
+      )
       .join('') || fallback
   if (!/^[$_\p{L}]/u.test(result)) result = `Value${result}`
   return keywords.has(result) ? `${result}Type` : result
@@ -327,16 +391,24 @@ function className(value: string, fallback: string): string {
 function fieldName(value: string): string {
   const parts = words(value)
   let result = parts.length
-    ? parts[0].toLocaleLowerCase() +
+    ? parts[0].toLowerCase().replace(nonJavaWordCharacters, '') +
       parts
         .slice(1)
-        .map((part) => part[0].toLocaleUpperCase() + part.slice(1).toLocaleLowerCase())
+        .map((part) =>
+          (part[0].toUpperCase() + part.slice(1).toLowerCase()).replace(nonJavaWordCharacters, ''),
+        )
         .join('')
     : 'value'
   if (!/^[$_\p{L}]/u.test(result))
     result = `value${result[0]?.toLocaleUpperCase() ?? ''}${result.slice(1)}`
-  // Java Character.toUpperCase (used by Lombok) cannot expand ß to JS's "SS".
-  if (result[0].toUpperCase().length > 1) result = `value${result}`
+  // Lombok uses JDK Character casing: avoid JS expansions and newer Unicode capitals.
+  const first = String.fromCodePoint(result.codePointAt(0)!)
+  const upper = first.toUpperCase()
+  if (
+    first.length === 1 &&
+    (upper.length > 1 || upper.replace(nonJavaWordCharacters, '') !== upper)
+  )
+    result = `value${result}`
   return keywords.has(result) ? `${result}Value` : result
 }
 

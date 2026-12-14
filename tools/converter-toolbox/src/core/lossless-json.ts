@@ -19,10 +19,10 @@ export function locate(source: string, index: number): ErrorLocation {
   let line = 1
   let column = 1
   for (let cursor = 0; cursor < index; cursor += 1) {
-    if (source[cursor] === '\n') {
+    if (source[cursor] === '\r' || (source[cursor] === '\n' && source[cursor - 1] !== '\r')) {
       line += 1
       column = 1
-    } else {
+    } else if (source[cursor] !== '\n') {
       column += 1
     }
   }

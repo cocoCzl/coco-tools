@@ -13,25 +13,25 @@ export function yamlSubsetToJson(source: string): string {
   const indents = ['']
   const padding = (depth: number): string => (indents[depth] ??= '  '.repeat(depth))
   let cursor = 0
+  const lineBreak = /\r\n?|\n/g
   let lineNumber = 0
   let current: Line | undefined
   const fail = (line: Line, column: number, message: string): never => {
-    throw new ToolError('YAML_SUBSET', message, {
-      index: line.start + column - 1,
-      line: line.number,
-      column,
-    })
+    throw new ToolError('YAML_SUBSET', message, locate(source, line.start + column - 1))
   }
   const next = (): Line | undefined => {
     while (cursor <= source.length) {
-      const start = cursor
-      const end = source.indexOf('\n', cursor)
-      const stop = end < 0 ? source.length : end
+      let start = cursor
+      lineBreak.lastIndex = cursor
+      const end = lineBreak.exec(source)
+      const stop = end?.index ?? source.length
       let raw = source.slice(cursor, stop)
-      cursor = end < 0 ? source.length + 1 : end + 1
+      cursor = end ? lineBreak.lastIndex : source.length + 1
       lineNumber += 1
-      if (raw.endsWith('\r')) raw = raw.slice(0, -1)
-      if (lineNumber === 1 && raw.startsWith('\uFEFF')) raw = ` ${raw.slice(1)}`
+      if (lineNumber === 1 && raw.startsWith('\uFEFF')) {
+        raw = raw.slice(1)
+        start += 1
+      }
       const body = raw.trimStart()
       const indent = raw.length - body.length
       const tab = raw.indexOf('\t')
@@ -52,6 +52,8 @@ export function yamlSubsetToJson(source: string): string {
     current = next()
   }
   const scalar = (value: string, line: Line, column: number, depth = 0): string => {
+    if (isSequence(value))
+      fail(line, column, '紧凑嵌套序列暂不支持，请换行并缩进，例如：\n-\n  - 1')
     if (/^[&*!]/.test(value)) fail(line, column, 'YAML 锚点、别名和标签暂不支持。')
     if (/^[|>]/.test(value)) fail(line, column, 'YAML 块文本暂不支持。')
     if (value.startsWith('"') || value.startsWith('[') || value.startsWith('{')) {
@@ -91,7 +93,8 @@ export function yamlSubsetToJson(source: string): string {
     if (raw === '<<') fail(line, line.indent + 1, 'YAML 合并键暂不支持。')
     let token = keyTokens.get(raw)
     if (!token) {
-      const json = scalar(raw, line, line.indent + 1)
+      // A bare '-' is a valid mapping key; it denotes a sequence only in value position.
+      const json = raw === '-' ? '"-"' : scalar(raw, line, line.indent + 1)
       // Only string tokens may be keys. JSON.parse here never sees a numeric token.
       if (!json.startsWith('"'))
         fail(line, line.indent + 1, 'YAML 映射键必须是字符串；请为数字或布尔值形式的键加引号。')
@@ -165,7 +168,7 @@ export function yamlSubsetToJson(source: string): string {
         if (current && current.indent > indent) block(current.indent, depth + 1)
         else writer.write('null')
       } else if (findColon(value) >= 0)
-        mapping(indent + 2, depth + 1, { ...item, indent: column - 1, text: value })
+        mapping(column - 1, depth + 1, { ...item, indent: column - 1, text: value })
       else writeScalar(value, item, column, depth + 1)
       if (current && current.indent > indent)
         fail(current, current.indent + 1, '序列项缩进不正确。')
@@ -175,8 +178,15 @@ export function yamlSubsetToJson(source: string): string {
   // YAML is a superset of JSON: accept multiline strict JSON roots too.
   const trimmed = source.trimStart()
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    const firstLine = uncomment(trimmed.split('\n', 1)[0]).trimEnd()
-    if (firstLine.endsWith('}') || firstLine.endsWith(']')) {
+    const firstLine = uncomment(trimmed.split(/\r\n?|\n/, 1)[0]).trimEnd()
+    let complete = false
+    try {
+      formatJson(firstLine)
+      complete = true
+    } catch {
+      // A closing bracket may belong to a child; validate the whole root below.
+    }
+    if (complete) {
       advance()
       const line = current!
       advance()
@@ -184,7 +194,17 @@ export function yamlSubsetToJson(source: string): string {
       writeScalar(line.text, line, line.indent + 1, 0)
       return writer.finish()
     }
-    return formatJson(source)
+    try {
+      return formatJson(trimmed)
+    } catch (error) {
+      if (error instanceof ToolError && error.location)
+        throw new ToolError(
+          error.code,
+          error.message,
+          locate(source, source.length - trimmed.length + error.location.index),
+        )
+      throw error
+    }
   }
   advance()
   if (!current)
